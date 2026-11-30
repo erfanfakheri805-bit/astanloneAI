@@ -109,6 +109,27 @@ Phases: `idle -> downloading -> installing -> ready`, plus `paused` and `failed`
 * **Crash guard.** A marker `<model>.loading` is written before the engine loads and lifted only after the first real answer. A marker found at the next
   start means the last load never finished: the model is not loaded again by itself (`crashed_before`); the user decides («مغز را دوباره امتحان کن») or
   chooses the lighter brain.
+* **The engine is given a name it recognises** (stage B4). The first real run on a phone (debug-build-21) downloaded and verified the model, then the engine
+  refused it within seconds, every time (`engine_load_failed`). Read in the source of the pinned engine release (LiteRT-LM v0.19.1,
+  `runtime/util/file_format_util.cc` and the JNI `nativeCreateEngine`): the app can hand the engine only a PATH (no open file), and by a path alone the engine
+  decides the file format from the path's ending (`.litertlm`, `.task`, `.tflite`; it cannot look into the file), so a file called `model.bin` is
+  "Unsupported or unknown file format". The model store keeps its own fixed name (`model.bin`; its registry requires exactly that), so
+  `litertlm_runtime.engine_visible_path` gives the engine a second NAME of the very same file in the same folder, `model.litertlm`: a hard link (same bytes, no extra
+  space), or a relative symbolic link where the phone refuses a hard link; a name already there and still leading to the file is reused, any other is replaced,
+  and when neither link can be made the load stops BEFORE the crash-guard marker and the engine with `engine_alias_failed` and the errno name. The file itself is
+  never moved, copied or changed; the marker (`model.bin.loading`) and the manager's handle keep the real path. The second name leaves with the file
+  (`ModelManager._drop_engine_name`: discard, quarantine, a file replaced by `adopt_file` / `import_local_file`, a file missing at start-up; a removal deletes the
+  whole folder) because as a hard link it would otherwise keep the whole file on the disk. Only the `.litertlm` runtime does this; the n-gram models keep loading from `model.bin`.
+  The Java bridge is unchanged. **Not run on a phone**: that the real engine now loads the model, and that the phone's storage permits the link, are exactly what the next real run shows.
+* **The engine's own words reach the user** (stage B4). Before, `ModelManager.load` kept only the error CODE, so the user read a guess («mostly the RAM») that was wrong
+  (the app told the user to close every app; nothing changed). Now the bridge's detail (already cut at 160 characters) travels with the failing stage as
+  `StageReport.detail` (the model manager keeps it in memory in `failure_detail`, beside - not inside - `ModelStatus`, so what the app shows and stores of a model is
+  unchanged): one plain line (control characters become spaces), at most 160 characters. `OwnBrain` stores it in the failure's detail as `<stage>: <words>`
+  (limit 200: the state file refuses a longer text or one with a control character, and then saves NOTHING, so the cleaning comes first); it is saved and survives
+  a restart. `failure_text` shows the words on a line of their own (isolated from the Persian) and gives the advice about the RAM ONLY when the words are about
+  memory (`out of memory`, `OOM`, `ENOMEM`, `bad_alloc`, ...); other words: it says the engine did not mention memory and asks the user to send the message; no
+  words: it says the engine gave no reason (and no longer claims "mostly the RAM"). The first-question failure (`smoke_failed`), the manual import's report and the
+  copy-paste self-test report (full detail, up to 200 characters, paths replaced) carry the words too. An older saved detail that is only a stage name still reads as before.
 * **Two locks in `ModelManager`.** A short one for the registry (`status`, `list_models`, `is_usable`, `model_path` never wait for a long answer) and a long
   one for load / test / answer / remove (two long things never overlap, and a removal waits instead of pulling the file from under an answer);
   `cancel_all` takes none and `unload(wait=False)` never waits.
@@ -199,6 +220,9 @@ This reading is of the engine's `main` branch; the pinned release (0.19.1) could
   resolved to it (`FetchPolicy.allow_vpn_fake_ips`, default on): never for an IP written in the URL, never for the other private ranges, one real private
   address in the same answer still refuses the whole answer, and the TLS handshake is still made for the original name. If the phone's real cause is
   another address (for example a provider's block page) the download is still refused and the message now shows the address. Not verified on the phone.
+* **The file-name fix (stage B4) is a diagnosis from the engine's source, not from the phone.** If the engine on the phone behaves as that source says, `model.litertlm`
+  is enough; if something else stands behind it (the file's real format, the engine's cache folder, memory, an unsupported chip), the failure text now carries the
+  engine's own words, so the next report names it. Hard links in the phone's app storage (Android 16, HyperOS) were not tried; the symbolic-link fall-back exists for that.
 * **The install percent is partly an estimate** (see section 4): measured only for the file check; the expected times of the engine steps are guesses.
 * **The download is kept alive by the background service of the body** (stage B, the body: `body_prompt959.md`), which was not run on a phone either: Android may
   refuse to start it from the background (Android 12+). Without the service the download only progresses while the app is open; if Android closes the
@@ -213,7 +237,8 @@ This reading is of the engine's `main` branch; the pinned release (0.19.1) could
 The seven production files that earlier stages pinned are byte-identical (`android_entry.py`, `core/core.py`, `ael/interpreter.py`,
 `runtime_integration/bridge.py`, `interface/server.py`, `runtime_integration/runtime_core.py`, `runtime_growth/runtime_growth_cycle.py`). The Android manifest
 is unchanged (no new permission, no new service in this piece), `versionCode 2` / `versionName "0.2.0"` stay, the Java layer stays thin (three files in this piece; five after the body, stage B),
-and the dependencies stay minimal (appcompat, the Kotlin BOM, and - only with the flags - the two engine libraries). Older tests were changed only
+and the dependencies stay minimal (appcompat, the Kotlin BOM, and - only with the flags - the two engine libraries). Stage B4 changes no Java file, no manifest and no build file (the APK
+build is the same as before). Older tests were changed only
 consciously, each with the reason written in the test (`# Prompt 959 (a conscious change of this pin, was ...)`).
 
 ## 10. Tests
@@ -235,6 +260,7 @@ All under `app/src/main/python/tests/`; none touches the real network or a real 
 | `test_litertlm_runtime_prompt959.py`, `test_litertlm_bridge_jvm_prompt959.py` | the runtime and the crash guard against a fake bridge; the Java bridge compiled against a stand-in engine (a drifted API is reported, not fatal) |
 | `test_model_runtime_locks_prompt959.py` | the two locks, readers and the stop never blocked by an answer, no deadlock under stress |
 | `test_model_progress_prompt959.py`, `test_install_notification_prompt959.py`, `test_net_vpn_fake_ip_prompt959.py` | (stage B3) the model pipeline's progress report; the notification, the chat lines and the test report of the install step; the narrow fake-address exception of the net guard |
+| `test_ownbrain_engine_alias_prompt959.py`, `test_ownbrain_engine_detail_prompt959.py` | (stage B4) the name the engine is given (hard link, symbolic-link fall-back, honest error, reuse / replacement, the crash guard staying on the real file, the second name leaving with the file) with an engine double that refuses a name it does not recognise, the way the real one does; the engine's own words from the manager to the chat, the state file (hostile / long words, a restart) and the reports |
 | `test_docs_own_brain_prompt959.py` | this document and the Persian guide stay true: the numbers are the code's, every sentence the guide tells the user to say is understood by the real classifiers |
 
 Mutation checks were run on the risky parts (the lock design against the old single lock, the stop paths, the resume ordering): the new tests fail

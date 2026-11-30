@@ -98,6 +98,7 @@ def _ownbrain(brain):
         return {"known": False}
     keys = ("phase", "sub", "choice", "percent", "bytes", "total", "code", "detail", "resumable", "consent")
     out = dict({k: _scalar(st.get(k)) for k in keys}, known=True)
+    out["detail"] = _clean(st.get("detail"), 200)                   # the engine's own words on a failure (stage B4): the generic cut would lose their end
     inst = st.get("install")
     if st.get("phase") == "installing" and isinstance(inst, dict) and inst.get("step"):      # where the install is (only while it runs)
         out.update({"install_" + k: _scalar(inst.get(k)) for k in ("step", "steps", "stage", "percent", "elapsed", "estimated")})

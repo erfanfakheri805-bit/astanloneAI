@@ -123,6 +123,8 @@ TEMPLATES = {"از مغزت بخواه …"}
 KNOWN = set(OWN_COMMANDS) | set(OTHER_COMMANDS) | LABELS | APP_SAYS | NOT_COMMANDS | TEMPLATES
 
 
+ENGINE_WORDS = "Failed to create engine: Unsupported or unknown file format."
+
 class GuideSentencesTests(unittest.TestCase):
     def setUp(self):
         self.text = read(GUIDE)
@@ -239,10 +241,20 @@ class GuideMessagesTests(unittest.TestCase):
             ("دانلود قطع شد / به سرور نرسیدم", RESUMABLE_MESSAGES["interrupted"][0], ("قطع", "از همان‌جا ادامه")),
             ("فایلِ روی سرور عوض شده", BM.failure_text("remote_changed"), ("فایلِ روی سرور عوض شده", "چیزی دانلود نشد")),
             ("اثرانگشتِ فایلِ دانلودشده نخورد", BM.failure_text("hash_mismatch"), ("دور ریخته شد", "چیزی نصب نشد")),
-            ("فایل سالم است ولی موتور نتوانست مغز را بارگذاری کند", BM.failure_text("engine_load_failed"),
-             ("فایل سالم است ولی موتور نتوانست مغز را بارگذاری کند", "رم")),
+            # Prompt 959 (stage B4; a conscious change of this pin, was: ONE row, «فایل سالم است ولی موتور نتوانست مغز را بارگذاری کند» with the
+            # fragment «رم», i.e. "mostly the RAM"): the real phone showed that blanket advice was WRONG - the engine refused the file NAME, the user
+            # closed every app and nothing changed. The app now shows the engine's own words and gives the RAM advice only when those words are about
+            # memory, so the guide explains these four cases, and each is held against the app's real words here.
+            ("فایل سالم است و نگه داشته شد، ولی موتور نتوانست مغز را بارگذاری کند", BM.failure_text("engine_load_failed", "load: " + ENGINE_WORDS),
+             ("فایل سالم است و نگه داشته شد، ولی موتور نتوانست مغز را بارگذاری کند", "(کد: engine_load_failed)", "موتور خودش گفت", ENGINE_WORDS,
+              "موتور از کمبودِ رم حرفی نزد", "دانلودِ دوباره لازم نیست")),
+            ("این یعنی حافظهٔ رم کم آمده", BM.failure_text("engine_load_failed", "load: out of memory"), ("این یعنی حافظهٔ رم کم آمده", "برنامه‌های دیگر را ببند")),
+            ("موتور دلیلش را نگفت", BM.failure_text("engine_load_failed", "load"), ("موتور دلیلش را نگفت", "برنامه‌های دیگر را هم ببند")),
+            ("برنامه نتوانست برای موتور یک نامِ", BM.failure_text("engine_alias_failed", "load: EPERM"),
+             ("برنامه نتوانست برای موتور یک نامِ", "(کد: engine_alias_failed)", "نه رم و نه فایل", "گوشی گفت")),
             ("دفعهٔ قبل وسطِ بارگذاری برنامه بسته شد", BM.failure_text("crashed_before"), ("از کار افتاد", "دوباره امتحان نمی‌کنم")),
             ("مغز به پرسشِ آزمایشی جواب نداد", BM.failure_text("smoke_test_failed"), ("پرسشِ آزمایشی", "«آماده» نمی‌گویم")),
+            ("خطِ `موتور گفت` با متنِ خودِ موتور", BM.failure_text("smoke_failed", "smoke: engine_generate_failed:boom"), ("موتور گفت", "engine_generate_failed:boom")),
             ("مغزِ خودم در N ثانیه جواب نداد", BM.llm_timeout(170), ("مغزِ خودم در ", " ثانیه جواب نداد", "کند است")),
             ("این مرحله را نمی‌شود وسطش قطع کرد", BM.busy_installing(), ("این مرحله را نمی‌شود وسطش قطع کرد", "چند دقیقه")),
             # Prompt 959 (stage B3; a conscious change of this pin, was: the fifteen rows above): the install step now shows its own line, and a blocked

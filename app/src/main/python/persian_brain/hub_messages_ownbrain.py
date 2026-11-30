@@ -9,9 +9,13 @@ when the model produced a real test answer, and what could not be checked is sai
 the conversation module (`hub_ownbrain`) does that, and only after the user's explicit «بله».
 """
 
+import re
+
 from net_tools.download import download_message
 from net_tools.resumable import RESUMABLE_MESSAGES
 from self_builder import fa_text
+
+from . import messages as M
 
 fa = fa_text.fa_number
 
@@ -281,6 +285,49 @@ def _blocked_address_text(detail):
             "روشنش کن). اگر باز هم همین شد، %s (نکتهٔ فنی: %s)" % (where, send, note))
 
 
+_MEMORY_SAID = re.compile(r"out of memory|outofmemory|\boom\b|enomem|bad_alloc|cannot allocate memory|not enough memory|insufficient memory", re.I)
+
+
+def _stage_and_words(detail):
+    """The own brain's failure detail is `<stage>` or `<stage>: <the engine's own words>` (`OwnBrain._stage_detail`, stage B4): `(stage, words)`.
+    Any other detail (a download's, an older saved one) is returned whole as the first part with no words."""
+    text = str(detail or "")
+    head, sep, rest = text.partition(": ")
+    if sep and head in _STAGE_FA:
+        return head, rest.strip()
+    return text, ""
+
+
+def _engine_line(said):
+    """What stands between two sentences of a failure text: a space, or - when the engine said something - its words on a line of their own."""
+    return ("\nموتور گفت: %s\n" % M.ltr(said)) if said else " "
+
+
+def _engine_text(code, said):
+    """The engine could not load the brain. Says what the ENGINE said (never a guess about the cause when it said something else) and what helps:
+    the RAM advice only when the engine's own words are about memory (stage B4: the real phone showed that a blanket «close other apps» was wrong).
+    The engine's words stand on a line of their own (they are English, and often end in a full stop)."""
+    if code == "engine_alias_failed":
+        lines = ["فایل مغز سالم است و نگه داشته شد، ولی برنامه نتوانست برای موتور یک نامِ %s از همان فایل بسازد (کد: %s)؛ این مشکلِ برنامه با این گوشی است، "
+                 "نه رم و نه فایل." % (M.ltr(".litertlm"), code)]
+        if said:
+            lines.append("گوشی گفت: %s" % M.ltr(said))
+        lines.append("همین پیام را برای سازندهٔ برنامه بفرست؛ دانلودِ دوباره لازم نیست و بعد از نصبِ نسخهٔ اصلاح‌شده «%s» را بگو." % RETRY)
+        return "\n".join(lines)
+    lines = ["فایل سالم است و نگه داشته شد، ولی موتور نتوانست مغز را بارگذاری کند (کد: %s)." % code]
+    if said:
+        lines.append("موتور خودش گفت: %s" % M.ltr(said))
+    if said and _MEMORY_SAID.search(said):
+        lines.append("این یعنی حافظهٔ رم کم آمده؛ برنامه‌های دیگر را ببند و «%s» را بگو. اگر باز هم همین شد، «%s» و بعد نسخهٔ سبک را بگیر." % (RETRY, DELETE))
+    elif said:
+        lines.append("موتور از کمبودِ رم حرفی نزد، پس بستنِ برنامه‌های دیگر احتمالاً چیزی را درست نمی‌کند. همین پیام را برای سازندهٔ برنامه بفرست؛ "
+                     "دانلودِ دوباره لازم نیست و بعد از نصبِ نسخهٔ اصلاح‌شده «%s» را بگو." % RETRY)
+    else:
+        lines.append("موتور دلیلش را نگفت. یک بار «%s» را بگو؛ اگر باز هم همین شد، همین پیام را برای سازندهٔ برنامه بفرست. "
+                     "(اگر رمِ گوشی کم است، برنامه‌های دیگر را هم ببند.)" % RETRY)
+    return "\n".join(lines)
+
+
 def failure_text(code, detail="", *, next_step=True):
     """Why the brain could not be completed, in words, and what stays (never says "done"). A failure of the download itself ends with what to say
     (`next_step`; the status leaves it out when it adds the «continue» line itself)."""
@@ -294,10 +341,12 @@ def failure_text(code, detail="", *, next_step=True):
         return ("فایل سالم است و نگه داشته شد، ولی موتورِ داخلِ برنامه با شکلی که انتظار می‌رفت نمی‌خواند؛ این ایرادِ برنامه است، نه گوشی‌ات. "
                 "همین پیام را برای سازندهٔ برنامه بفرست تا هماهنگش کند؛ بعد از نصبِ نسخهٔ درست «%s» را بگو (دانلودِ دوباره لازم نیست). "
                 "(نکتهٔ فنی: api_mismatch%s)" % (RETRY, (" — " + str(detail)[:80]) if detail else ""))
+    stage_name, said = _stage_and_words(detail)
     if code in ("engine_load_failed", "model_file_invalid", "model_file_unreadable", "not_loaded") or code.startswith("engine_"):
-        return ("فایل سالم است ولی موتور نتوانست مغز را بارگذاری کند (%s). اغلب حافظهٔ رم کم آمده؛ برنامه‌های دیگر را ببند و «%s» را بگو." % (code, RETRY))
-    if code in ("smoke_test_failed", "smoke_failed") or str(detail) == "smoke":
-        return ("مغز بارگذاری شد ولی به پرسشِ آزمایشی جوابِ درستی نداد (%s)؛ برای همین «آماده» نمی‌گویم. «%s» را بگو تا دوباره آزمایش کنم." % (code, RETRY))
+        return _engine_text(code, said)
+    if code in ("smoke_test_failed", "smoke_failed") or stage_name == "smoke":
+        return ("مغز بارگذاری شد ولی به پرسشِ آزمایشی جوابِ درستی نداد (%s)؛ برای همین «آماده» نمی‌گویم.%s«%s» را بگو تا دوباره آزمایش کنم."
+                % (code, _engine_line(said), RETRY))
     if code in ("hash_mismatch", "size_mismatch", "remote_changed", "host_not_allowed"):
         text = (RESUMABLE_MESSAGES.get(code) or download_message(code))[0]
         if "نصب نشد" not in text:
@@ -316,10 +365,10 @@ def failure_text(code, detail="", *, next_step=True):
     if code == "not_usable":
         return ("فایل مغز روی گوشی هست ولی الان آمادهٔ کار نیست و دلیلِ دقیقش را نمی‌دانم. «%s» را بگو تا یک بار دیگر بارگذاری و آزمایشش کنم؛ "
                 "اگر نشد «%s»." % (RETRY, DELETE))
-    stage = _STAGE_FA.get(str(detail))
+    stage = _STAGE_FA.get(stage_name)
     where = (" در مرحلهٔ %s" % stage) if stage else ""
-    return ("کار با کدِ «%s»%s متوقف شد؛ برای همین «آماده» نمی‌گویم. چیزی را پاک نکردم. برای یک بار دیگر امتحان «%s» را بگو؛ "
-            "اگر می‌خواهی همه‌چیز پاک شود «%s»." % (code or "نامشخص", where, RETRY, DELETE))
+    return ("کار با کدِ «%s»%s متوقف شد؛ برای همین «آماده» نمی‌گویم.%sچیزی را پاک نکردم. برای یک بار دیگر امتحان «%s» را بگو؛ "
+            "اگر می‌خواهی همه‌چیز پاک شود «%s»." % (code or "نامشخص", where, _engine_line(said), RETRY, DELETE))
 
 
 def status(st, brain_title=""):

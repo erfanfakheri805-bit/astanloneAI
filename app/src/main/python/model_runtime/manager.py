@@ -34,6 +34,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from .card import CardError, ModelCard, LOCAL_IMPORT, license_policy, parse_card
+from .litertlm_runtime import ENGINE_FILE_NAME
 from .runtimes import (InferenceRuntime, LoadedModel, RuntimeGenerateError, RuntimeLoadError, default_runtimes)
 from .store import STATES, ModelStore, validate_entry
 
@@ -51,6 +52,12 @@ TRANSITIONS: Dict[str, frozenset] = {
 }
 _COPY_CHUNK = 1 << 20
 _PROGRESS_EVERY = 0.5                      # seconds between two progress reports while a long file is read (Prompt 959, stage B3)
+_DETAIL_CHARS = 160                        # the engine's own words about a failed load or first answer (Prompt 959, stage B4)
+
+
+def _one_line(text: object, limit: int = _DETAIL_CHARS) -> str:
+    """One line of plain text: control characters and runs of whitespace become single spaces, then cut at `limit`."""
+    return " ".join("".join(" " if (ord(ch) < 32 or ord(ch) == 127) else ch for ch in str(text or "")).split())[:limit]
 
 
 def _tell(progress, stage: str, fraction=None, done: int = 0, total: int = 0) -> None:
@@ -166,6 +173,7 @@ class StageReport:
     stage: str
     ok: bool
     code: str
+    detail: str = ""        # (stage B4) the engine's own words about why this stage failed: one line, '' when the stage passed or the engine said nothing
 
 
 @dataclass(frozen=True)
@@ -208,6 +216,7 @@ class ModelManager:
         self._recovery: Optional[dict] = None
         self._loaded: Dict[str, LoadedModel] = {}
         self._trusted: set = set()
+        self._fail_detail: Dict[str, str] = {}                       # model id -> the engine's words about its last failure (memory only)
 
     # ---- plumbing -----------------------------------------------------------
 
@@ -297,8 +306,14 @@ class ModelManager:
                         pass
         return loaded is not None
 
-    def _fail(self, model_id: str, stage: str, code: str) -> ModelStatus:
+    def failure_detail(self, model_id: str) -> str:
+        """The engine's own words about the last failed load or first answer of this model - one line, '' when there are none (a stage that passed
+        clears them; they are kept in memory only, so after a restart the next try produces them again)."""
+        return self._fail_detail.get(model_id, "")
+
+    def _fail(self, model_id: str, stage: str, code: str, detail: str = "") -> ModelStatus:
         entry = self._ensure()[model_id]
+        self._fail_detail[model_id] = _one_line(detail)
         self._drop(model_id)
         if entry["state"] != "failed":
             self._move(model_id, "failed", stage=stage, reasons=[code])
@@ -394,6 +409,7 @@ class ModelManager:
                 return self._status(model_id, False, "unknown_model")
             card = self._card(entry)
             self._drop(model_id)                                     # the engine gives its memory back before the file goes
+            self._fail_detail.pop(model_id, None)
             directory = self._store.model_dir(card.model_id, card.version)
             shutil.rmtree(directory, ignore_errors=True)
             del self._ensure()[model_id]
@@ -451,12 +467,24 @@ class ModelManager:
             return self._status(model_id, True, "ok", stage="download")
 
     @staticmethod
+    def _drop_engine_name(path: str) -> None:
+        """The second NAME some engines are given for the model file (`model.litertlm`, see `litertlm_runtime.engine_visible_path`) goes whenever
+        the file does or is replaced: as a hard link it would otherwise keep the whole file (gigabytes) on the disk."""
+        name = os.path.join(os.path.dirname(path), ENGINE_FILE_NAME)
+        if name != path:
+            try:
+                os.unlink(name)
+            except OSError:
+                pass
+
+    @staticmethod
     def _discard_file(path: str) -> None:
         for candidate in (path, path + ".partial"):
             try:
                 os.unlink(candidate)
             except OSError:
                 pass
+        ModelManager._drop_engine_name(path)
 
     def import_local_file(self, model_id: str, src_path: str) -> ModelStatus:
         with self._op_lock, self._lock:
@@ -491,6 +519,7 @@ class ModelManager:
                         out.write(chunk)
                     out.flush()
                     os.fsync(out.fileno())
+                self._drop_engine_name(target)
                 os.replace(partial, target)
             except OSError:
                 self._discard_file(target)
@@ -522,6 +551,7 @@ class ModelManager:
             target = self._file_path(entry)
             try:
                 os.makedirs(os.path.dirname(target), exist_ok=True)
+                self._drop_engine_name(target)
                 os.replace(src_path, target)
             except OSError as err:
                 if err.errno != errno.EXDEV:
@@ -579,6 +609,7 @@ class ModelManager:
             os.makedirs(self._store.rejected_dir, exist_ok=True)
             target = os.path.join(self._store.rejected_dir, "%s-%s-%d.bin" % (card.model_id, card.version, int(self._clock())))
             os.replace(path, target)
+            self._drop_engine_name(path)
             self._note("quarantined", card.model_id, {"file": os.path.basename(target)})
         except OSError:
             self._discard_file(path)
@@ -630,12 +661,13 @@ class ModelManager:
                 loaded = runtime.load(path, card)                              # the long part (a model of 1-3 GB): no short lock is held
             except RuntimeLoadError as err:
                 with self._lock:
-                    return self._fail(model_id, "load", err.code)
-            except Exception:
+                    return self._fail(model_id, "load", err.code, err.detail)
+            except Exception as exc:
                 with self._lock:
-                    return self._fail(model_id, "load", "engine_load_failed")
+                    return self._fail(model_id, "load", "engine_load_failed", type(exc).__name__)
             with self._lock:
                 self._loaded[model_id] = loaded
+                self._fail_detail.pop(model_id, None)
                 return self._status(model_id, True, "ok", stage="load")
 
     def smoke_test(self, model_id: str) -> ModelStatus:
@@ -660,14 +692,14 @@ class ModelManager:
                     return self._fail(model_id, "smoke", "smoke_failed")
             try:
                 report = runtime.smoke_test(handle)                            # the real question to the real engine: no short lock is held
-            except Exception:
+            except Exception as exc:
                 with self._lock:
-                    return self._fail(model_id, "smoke", "smoke_failed")
+                    return self._fail(model_id, "smoke", "smoke_failed", type(exc).__name__)
             with self._lock:
                 entry["smoke"] = {"ok": bool(report.ok), "details": str(report.details)[:200], "excerpt": str(report.output_excerpt)[:200],
                                   "at": float(self._clock()), "runtime": runtime.name}
                 if not report.ok:
-                    return self._fail(model_id, "smoke", "smoke_failed")
+                    return self._fail(model_id, "smoke", "smoke_failed", str(report.details))
                 if entry["state"] != "usable":
                     self._move(model_id, "usable", stage="smoke")
                 else:
@@ -684,8 +716,9 @@ class ModelManager:
         for name, step in (("verify", lambda mid: self.verify(mid, progress)), ("compatibility", self.check_compatibility),
                            ("load", self.load), ("smoke", self.smoke_test)):
             _tell(progress, name, 0.0 if name == "verify" else None)
+            self._fail_detail.pop(model_id, None)                    # only what THIS stage says is reported with it
             last = step(model_id)
-            stages.append(StageReport(name, last.ok, last.code))
+            stages.append(StageReport(name, last.ok, last.code, "" if last.ok else self.failure_detail(model_id)))
             if not last.ok:
                 return PipelineReport(model_id, False, tuple(stages), last)
         return PipelineReport(model_id, last.usable, tuple(stages), last)
@@ -835,6 +868,7 @@ class ModelManager:
                 elif entry["state"] in ("downloaded", "verified", "compatible", "usable") \
                         and not os.path.isfile(self._file_path(entry)):
                     entry["file"], entry["smoke"] = None, None
+                    self._drop_engine_name(self._file_path(entry))
                     self._move(model_id, "registered", stage="recover", reasons=["file_missing"])
                     report["missing_files"].append(model_id)
             if os.path.isdir(self._store.root):

@@ -102,7 +102,8 @@ def import_done(model_id, title, report, imported_before=False):
              "فایل وارد شد؛ اثرانگشتش حساب و نسخهٔ موقتیِ ورودی پاک شد."]
     for stage in report.stages:
         label = HT.STAGE_LABEL.get(stage.stage, stage.stage)
-        lines.append("• %s: %s" % (label, "گذشت" if stage.ok else "ناموفق (%s)" % _LTR(stage.code, 40)))
+        said = str(getattr(stage, "detail", "") or "")
+        lines.append("• %s: %s" % (label, "گذشت" if stage.ok else "ناموفق (%s)" % _LTR(stage.code + ((": " + said) if said else ""), 40 + len(said[:160]))))
     status = report.status
     if status.usable:
         lines.append("نتیجه: مدلِ «%s» همهٔ مراحل را گذراند و قابل استفاده است. از این به بعد هر پیامی که بخش‌های دیگرِ برنامه جوابش را نداشته باشند، "

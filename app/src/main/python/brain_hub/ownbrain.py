@@ -68,6 +68,8 @@ SLOW_FACTOR = 4.0                      # an estimated step that has lasted this 
 _NO_INSTALL = {"stage": "", "step": 0, "steps": len(INSTALL_STEPS), "percent": 0, "stage_percent": None, "elapsed": 0, "estimated": False,
                "slow": False}
 _BLOCKED_IPS = 2                       # how many of the addresses behind a blocked download are written into the failure's detail
+_DETAIL_CHARS = 200                    # the state file refuses a text longer than 200 characters (and then saves nothing): the failure's detail ends there
+_ENGINE_WORDS_CHARS = 160              # how much of the engine's own error text goes into that detail (after "<stage>: ")
 
 
 @dataclass(frozen=True)
@@ -591,7 +593,7 @@ class OwnBrain:
                 "runtime_hint": "litertlm", "min_free_mb": 0, "notes": "own brain (fetched by the app itself)"}
 
     def _fail(self, code, detail=""):
-        self._set(phase="failed", code=str(code)[:60], detail=str(detail)[:120])
+        self._set(phase="failed", code=str(code)[:60], detail=str(detail)[:_DETAIL_CHARS])
 
     def _should_stop(self):
         """The downloader's stop flag, looked at between chunks: the user's stop, or the app's internet switch turned off meanwhile."""
@@ -681,7 +683,16 @@ class OwnBrain:
         if getattr(report, "ok", False) and getattr(report.status, "usable", False):
             return self._ready(choice)
         last = report.stages[-1] if getattr(report, "stages", None) else None
-        return self._fail(getattr(last, "code", "") or report.status.code or "prepare_failed", getattr(last, "stage", ""))
+        return self._fail(getattr(last, "code", "") or report.status.code or "prepare_failed", self._stage_detail(last))
+
+    @staticmethod
+    def _stage_detail(last):
+        """`<stage>` - or `<stage>: <the engine's own words>` when the model manager passed them on (stage B4) - for the failed step `last`. The
+        words are made one plain line first: the state file refuses control characters, and a refused state would not be saved at all."""
+        stage = str(getattr(last, "stage", "") or "")[:24]
+        said = "".join(" " if (ord(ch) < 32 or ord(ch) == 127) else ch for ch in str(getattr(last, "detail", "") or ""))
+        said = " ".join(said.split())[:_ENGINE_WORDS_CHARS]
+        return ("%s: %s" % (stage, said)) if (stage and said) else stage
 
     def _ready(self, choice):
         self._set(phase="ready", code="", detail="", model_id=choice.model_id, ready_at=float(self._clock()))

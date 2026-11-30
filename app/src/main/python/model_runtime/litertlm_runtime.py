@@ -19,11 +19,16 @@ Before the engine is loaded a marker file `<model>.loading` is written; it is re
 still there at the next start means the last attempt never finished, so the model is NOT loaded again by itself (`crashed_before`); the user decides
 with «مغز را دوباره امتحان کن» (`reset_crash_guard`) or chooses the lighter brain.
 
+The engine reads the file FORMAT from the file NAME (Prompt 959, stage B4): given a path, LiteRT-LM v0.19.1 accepts `.litertlm` / `.task` / `.tflite`
+and answers anything else ("Unsupported or unknown file format"), because by a path alone it cannot look into the file. The model store keeps the file
+under its own fixed name (`model.bin`), so `load()` gives the engine a second NAME of the very same file (`engine_visible_path`): see there.
+
 UNVERIFIED ON A DEVICE: this delivery could only exercise the Python side against a fake bridge and the Java side against a stand-in engine.
 """
 
 from __future__ import annotations
 
+import errno
 import os
 import time
 from typing import Callable, Optional, Sequence, Tuple
@@ -32,13 +37,16 @@ from .card import ModelCard
 from .mediapipe_runtime import _cut
 from .runtimes import (InferenceRuntime, LoadedModel, RuntimeAvailability, RuntimeGenerateError, RuntimeLoadError, SmokeReport)
 
-__all__ = ["LiteRtLmRuntime", "BRIDGE_CLASS", "REQUIRES", "ENGINE_CONTEXT_TOKENS", "MARKER_SUFFIX", "reset_crash_guard", "crash_guard_active",
-           "parse_result", "encode_history"]
+__all__ = ["LiteRtLmRuntime", "BRIDGE_CLASS", "REQUIRES", "ENGINE_CONTEXT_TOKENS", "MARKER_SUFFIX", "ENGINE_SUFFIX", "ENGINE_FILE_NAME",
+           "engine_visible_path", "reset_crash_guard", "crash_guard_active", "parse_result", "encode_history"]
 
 BRIDGE_CLASS = "com.erfan.standaloneai.LiteRtLmBridge"
 REQUIRES = ("com.google.ai.edge.litertlm:litertlm-android (an APK built with the on-device brain engine)",)
 ENGINE_CONTEXT_TOKENS = 2048          # input + output tokens the engine's KV-cache is sized for (a phone-friendly window)
 MARKER_SUFFIX = ".loading"
+ENGINE_SUFFIX = ".litertlm"           # the file ending the engine recognises by itself (it decides the format from the name; stage B4)
+ENGINE_FILE_NAME = "model" + ENGINE_SUFFIX
+DETAIL_CHARS = 160                    # how much of the engine's own error text is kept (the bridge already cuts it at 160)
 TURN_SEP = "\x1e"
 FIELD_SEP = "\x1f"
 MAX_HISTORY_TURNS = 6
@@ -95,6 +103,53 @@ def reset_crash_guard(model_path: str) -> bool:
         return True
     except OSError:
         return False
+
+
+def _errno_name(exc: BaseException) -> str:
+    """The phone's own name for what went wrong (`EPERM`, `EACCES`, ...); the exception's type when it carries no error number."""
+    return errno.errorcode.get(getattr(exc, "errno", None) or 0, type(exc).__name__)
+
+
+def _same_file(first: str, second: str) -> bool:
+    try:
+        return os.path.samefile(first, second)
+    except OSError:
+        return False
+
+
+def engine_visible_path(path: str) -> str:
+    """The NAME the engine is given for the model file (stage B4).
+
+    LiteRT-LM reads a model by a path alone and then decides the file format from the path's ending (`.litertlm`, `.task`, `.tflite`); it cannot look
+    into the file, because the app hands it no open file. The model store keeps the file as `model.bin` (its registry requires exactly that), and
+    the engine answered a `model.bin` with "Unsupported or unknown file format" - on the real phone, every time. So the engine is given a second NAME
+    of the very same file, `model.litertlm` in the same folder: a hard link (the same bytes, no extra space), or - where the phone refuses a hard
+    link - a symbolic link. The model file itself is never moved, renamed, copied or changed. A name that is already there and still leads to this
+    very file is reused; any other (left by a file that has since been replaced) is removed and made again. A path that already ends in `.litertlm`
+    is returned as it is. Raises `RuntimeLoadError("engine_alias_failed", <errno name>)` when neither kind of link can be made."""
+    path = str(path)
+    if path.endswith(ENGINE_SUFFIX):
+        return path
+    alias = os.path.join(os.path.dirname(path), ENGINE_FILE_NAME)
+    if os.path.lexists(alias):
+        if _same_file(alias, path):
+            return alias
+        try:
+            if os.path.isdir(alias) and not os.path.islink(alias):
+                raise RuntimeLoadError("engine_alias_failed", "EISDIR")
+            os.unlink(alias)
+        except OSError as exc:
+            raise RuntimeLoadError("engine_alias_failed", _errno_name(exc)) from None
+    try:
+        os.link(path, alias)
+        return alias
+    except (OSError, AttributeError, NotImplementedError):    # refused by the phone - or not offered by this Python build at all
+        pass
+    try:
+        os.symlink(os.path.basename(path), alias)             # relative: the link and the file are in the same folder
+        return alias
+    except (OSError, AttributeError, NotImplementedError) as exc:
+        raise RuntimeLoadError("engine_alias_failed", _errno_name(exc)) from None
 
 
 class _Handle:
@@ -200,6 +255,7 @@ class LiteRtLmRuntime(InferenceRuntime):
             raise RuntimeLoadError("model_file_unreadable") from None
         if crash_guard_active(path):
             raise RuntimeLoadError("crashed_before", "unfinished_load")
+        engine_path = engine_visible_path(path)               # the engine reads the format from the NAME; the marker and the handle keep the real path
         try:
             with open(_marker(path), "w", encoding="ascii") as handle:
                 handle.write("loading since %d\n" % int(self._clock()))
@@ -207,14 +263,14 @@ class LiteRtLmRuntime(InferenceRuntime):
             raise RuntimeLoadError("io_error", "marker") from None
         try:
             bridge = self._bridge()
-            raw = bridge.load(str(path), self._context_tokens)
+            raw = bridge.load(engine_path, self._context_tokens)
         except Exception as exc:                              # Python-level error: the process survived, so the guard is lifted
             reset_crash_guard(path)
             raise RuntimeLoadError("engine_load_failed", type(exc).__name__) from None
         kind, code, detail = parse_result(raw)
         if kind != "OK":                                      # an error STRING from the bridge: the process survived too
             reset_crash_guard(path)
-            raise RuntimeLoadError(code if code and code != "engine_error" else "engine_load_failed", detail[:80])
+            raise RuntimeLoadError(code if code and code != "engine_error" else "engine_load_failed", detail[:DETAIL_CHARS])
         return LoadedModel(card.model_id, self.name, _Handle(bridge, str(path)), path)
 
     def chat(self, loaded: LoadedModel, system: str, turns: Sequence[Tuple[str, str]], user: str, *, max_tokens: int) -> str:
@@ -230,7 +286,7 @@ class LiteRtLmRuntime(InferenceRuntime):
             raise RuntimeGenerateError("engine_generate_failed", type(exc).__name__) from None
         kind, text, detail = parse_result(raw)
         if kind != "OK":
-            raise RuntimeGenerateError(text or "engine_generate_failed", detail[:80])
+            raise RuntimeGenerateError(text or "engine_generate_failed", detail[:DETAIL_CHARS])
         if not text.strip():
             raise RuntimeGenerateError("engine_bad_output", "empty")
         return _cut(text, max_tokens)
